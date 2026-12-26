@@ -2,7 +2,7 @@
 
 [Grebe](https://github.com/chalkstreamdev/grebe), the engine behind
 [BackgammonDB](https://backgammondb.com), spoken as a
-[Backgammon Engine Protocol](https://github.com/customation/bep) engine:
+[Backgammon Engine Protocol](https://github.com/customation/backgammon-engine-protocol) engine:
 JSON-RPC 2.0 over stdin/stdout.
 
 The search, the network, the cube and the match equity table are Grebe's own,
@@ -58,7 +58,7 @@ compiler. On Windows that is LLVM's `clang-cl` with the Visual Studio C++ build
 tools; `CLANG_CL` names it when it is not in `C:\Program Files\LLVM`.
 
 ```
-git clone https://github.com/customation/bep
+git clone https://github.com/customation/backgammon-engine-protocol bep
 git clone --recurse-submodules https://github.com/customation/grebe-engine
 cd grebe-engine
 cargo build --release
