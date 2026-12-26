@@ -1,0 +1,21 @@
+[package]
+name = "grebe-engine"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Grebe by BackgammonDB as a Backgammon Engine Protocol engine: JSON-RPC over stdio"
+
+# `bep-protocol` brings the contract types, the GnuBG id codecs and the stdio
+# framing. The search, the network, the bearoff tables and the cube are Grebe's
+# C++, compiled in by build.rs from the pinned submodule in `grebe/`.
+[dependencies]
+bep-protocol = { path = "../bep/protocol-rs" }
+serde = "1"
+serde_json = "1"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+lto = true
+strip = true

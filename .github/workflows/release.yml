@@ -1,0 +1,366 @@
+# Builds a Grebe engine pack for every platform the app runs on.
+#
+# A pack is what engine-distribution.md describes: a directory named
+# <id>/<version>/ holding engine.json, the executable and its data. The app
+# downloads it from gammonbase.com and spawns the executable over BEP; nothing
+# here goes into the installer and nothing goes behind the paywall.
+#
+# Grebe's source, network and bearoff table are the `grebe` submodule, at the
+# commit this repository pins. Upgrading Grebe is moving the pin and raising the
+# version in Cargo.toml.
+
+name: Build engine packs
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # Must match the site's ObjectStorage config.
+  S3_ENDPOINT: https://s3.fr-par.scw.cloud
+  S3_BUCKET: gammonbase-assets-prod
+  # EngineCatalogueService composes the catalogue from exactly this prefix.
+  ENGINES_PREFIX: engines
+  ENGINE_ID: grebe
+
+jobs:
+  pack:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    # The Apple signing credentials live here, restricted to main and v* tags.
+    environment: release
+    # actions: write is what lets the macOS build switch the notarization
+    # poller on. Naming a permissions block makes it exhaustive — anything
+    # not listed is dropped — so contents: read is spelled out for the
+    # checkout it would otherwise lose.
+    permissions:
+      actions: write
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04,    target: x86_64-unknown-linux-gnu,  exe: grebe-engine }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc,    exe: grebe-engine.exe }
+          - { os: macos-latest,   target: aarch64-apple-darwin,      exe: grebe-engine }
+          # NO macos-x86_64. pglite-oxide has no Apple-Intel ahead-of-time
+          # runtime, so the app starts there and cannot open its own database
+          # (local-cloud-parity.md). A platform that cannot store a match is
+          # not one to ship an engine for.
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, exe: grebe-engine }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: engine
+          submodules: true
+
+      - name: Check out the protocol
+        uses: actions/checkout@v4
+        with:
+          repository: customation/backgammon-engine-protocol
+          path: bep
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # On Windows build.rs compiles with clang-cl, which the runner's LLVM has.
+      - name: Build
+        working-directory: engine
+        run: cargo build --release --target ${{ matrix.target }}
+
+      # Grebe's own record of 200 decisions, both tiers, answered by the binary's
+      # code on this platform.
+      - name: Check the answers are Grebe's
+        working-directory: engine
+        run: cargo test --release --target ${{ matrix.target }}
+
+      - name: Assemble the pack
+        shell: bash
+        working-directory: engine
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          pack="pack/${ENGINE_ID}/${version}"
+          mkdir -p "${pack}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" "${pack}/"
+          cp grebe/data/puretd-prob5-512-512-256-256.bin grebe/data/bearoff-os6-u16.bin "${pack}/"
+          # The binary holds Grebe, HedgeHog, PureTD and Highway. Their licences
+          # ask that the notices go where the code goes.
+          mkdir -p "${pack}/licenses"
+          cp LICENSE "${pack}/licenses/grebe-engine-MIT.txt"
+          cp grebe/LICENSE "${pack}/licenses/grebe-MIT.txt"
+          cp grebe/NOTICE.md "${pack}/licenses/grebe-NOTICE.md"
+          cp grebe/LICENSES/* "${pack}/licenses/"
+          cat > "${pack}/engine.json" <<JSON
+          {
+            "id": "${ENGINE_ID}",
+            "name": "Grebe",
+            "version": "${version}",
+            "command": "${{ matrix.exe }}",
+            "args": [],
+            "instances": 1
+          }
+          JSON
+          ls -l "${pack}"
+          du -sh "${pack}"
+
+      # Signed BEFORE the archive is made, because what gets notarized is the
+      # zip and what Apple checks inside it is the signature on the binary.
+      # Signing afterwards would sign a file nobody runs.
+      #
+      # Only one file to sign: Grebe's C++ is compiled into the executable. The
+      # data files beside it are not code and are not signed; the archive's
+      # digest is what protects them.
+      - name: Sign for macOS
+        if: startsWith(matrix.target, 'aarch64-apple') || startsWith(matrix.target, 'x86_64-apple')
+        shell: bash
+        working-directory: engine
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY KEYCHAIN_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::$name is not set on the 'release' environment."
+              exit 1
+            fi
+          done
+
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+
+          CERT="$RUNNER_TEMP/certificate.p12"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT"
+          security import "$CERT" -P "$APPLE_CERTIFICATE_PASSWORD" -k "$KEYCHAIN" \
+            -T /usr/bin/codesign -f pkcs12
+          rm -f "$CERT"
+
+          # Without this, codesign blocks on a GUI prompt for keychain access
+          # that nobody can answer, and the job hangs until it times out.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          # Search order, not replacement: the system keychain still has to be
+          # reachable for the Apple intermediates.
+          security list-keychain -d user -s "$KEYCHAIN" login.keychain-db
+
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          BIN="pack/${ENGINE_ID}/${version}/${{ matrix.exe }}"
+          # --options runtime is Hardened Runtime, which notarization requires.
+          # --timestamp is a secure timestamp, also required: without it the
+          # signature stops verifying the day the certificate expires.
+          codesign --force --options runtime --timestamp \
+            --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
+
+          # The exit code of codesign is not the answer to "is it signed".
+          codesign --verify --strict --verbose=2 "$BIN"
+          codesign --display --verbose=2 "$BIN" 2>&1 | grep -E "Authority|Timestamp|flags" || true
+
+      # Proof the pack runs, not just that it built: describe over real BEP
+      # framing, from the assembled directory, exactly as the app spawns it.
+      - name: Check the pack answers the protocol
+        shell: bash
+        working-directory: engine
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          python .github/describe_check.py "pack/${ENGINE_ID}/${version}/${{ matrix.exe }}"
+
+      # The layout gammonbase.com's catalogue reads: identity.json per engine,
+      # release.json plus a zip per version and platform. Building it here means
+      # publishing is an upload rather than a construction.
+      - name: Make the catalogue release
+        shell: bash
+        working-directory: engine
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          python .github/make_release.py \
+            --pack "pack/${ENGINE_ID}/${version}" \
+            --out release \
+            --id "${ENGINE_ID}" \
+            --name "Grebe" \
+            --description "Grebe by BackgammonDB (backgammondb.com). PureTD's network in a search of its own, 2-ply and 3-ply, with its own cube decisions." \
+            --licence "MIT" \
+            --source-url "https://github.com/customation/grebe-engine" \
+            --version "${version}" \
+            --target "${{ matrix.target }}" \
+            --command "${{ matrix.exe }}"
+
+
+
+      # macOS does NOT publish from the publish job. It submits and walks away.
+      #
+      # Apple's notary queue cannot be waited out: sage's archives came back in
+      # 22 minutes once and ran past 80 on the same account the same day, and
+      # Apple documents 24-72 hours for anything that trips extended review. A
+      # job that blocks on that is a release that can be lost to it — notarytool
+      # exits, the runner is destroyed, Apple accepts an hour later and there is
+      # nothing left to publish.
+      #
+      # So: submit without waiting, stage the archive under a prefix the
+      # catalogue never reads, with the submission id beside it.
+      # complete-notarization.yml promotes it once Apple has answered, so twenty
+      # minutes and seventy-two hours become the same case.
+      - name: Submit for notarization and stage
+        if: startsWith(matrix.target, 'aarch64-apple') || startsWith(matrix.target, 'x86_64-apple')
+        shell: bash
+        working-directory: engine
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.SCW_OBJECT_STORAGE_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCW_OBJECT_STORAGE_SECRET_KEY }}
+          AWS_DEFAULT_REGION: fr-par
+        run: |
+          MANIFEST="$(find release -name release.json)"
+          DIR="$(dirname "$MANIFEST")"
+          VERSION="$(jq -r .version "$MANIFEST")"
+          PLATFORM="$(jq -r .platform "$MANIFEST")"
+          ARCHIVE="$(jq -r .file "$MANIFEST")"
+
+          KEY="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$KEY"
+          trap 'rm -f "$KEY"' EXIT
+
+          LOG="$RUNNER_TEMP/notary.txt"
+          # No --wait. The submission is handed over and the job moves on.
+          xcrun notarytool submit "$DIR/$ARCHIVE" \
+            --key "$KEY" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" 2>&1 | tee "$LOG"
+
+          ID="$(grep -Eo '  id: [0-9a-f-]{36}' "$LOG" | head -1 | awk '{print $2}')"
+          if [ -z "$ID" ]; then
+            echo "::error::notarytool did not report a submission id; nothing was submitted"
+            exit 1
+          fi
+
+          # Built by adding to the manifest rather than by retyping it, so the
+          # poller publishes the digest taken of the archive that was actually
+          # signed and submitted, and composes no value of its own.
+          jq --arg id "$ID" --arg engine "$ENGINE_ID" --arg commit "$GITHUB_SHA" \
+             --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+             '. + {submissionId: $id, engineId: $engine, commit: $commit, submittedUtc: $at}' \
+             "$MANIFEST" > pending.json
+          cat pending.json
+
+          STAGE="s3://${S3_BUCKET}/staging/${ENGINES_PREFIX}/${ENGINE_ID}/${VERSION}/${PLATFORM}"
+          aws s3 cp "$DIR/$ARCHIVE" "$STAGE/$ARCHIVE" \
+            --endpoint-url "$S3_ENDPOINT" --content-type application/zip
+          aws s3 cp pending.json "$STAGE/pending.json" \
+            --endpoint-url "$S3_ENDPOINT" --content-type application/json
+
+          {
+            echo "### Submitted for notarization: $PLATFORM"
+            echo
+            echo "- submission id: \`$ID\`"
+            echo "- staged at: \`staging/${ENGINES_PREFIX}/${ENGINE_ID}/${VERSION}/${PLATFORM}/\`"
+            echo
+            echo "Not published yet. **Complete notarization** now polls hourly,"
+            echo "publishes it, then switches itself off again."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Strictly after staging: the poller must never wake to an empty bucket and
+      # conclude there is nothing to wait for. Idempotent, so every macOS entry
+      # in the matrix can run it without coordinating.
+      - name: Start the notarization poller
+        if: startsWith(matrix.target, 'aarch64-apple') || startsWith(matrix.target, 'x86_64-apple')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # NOT `|| true`. If this fails the archive sits in staging with nothing
+        # coming to publish it — a release that silently never lands. Better a
+        # red job that says so while the submission id is still on screen.
+        run: gh workflow enable complete-notarization.yml --repo "$GITHUB_REPOSITORY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: grebe-${{ matrix.target }}
+          path: engine/release
+
+  publish:
+    name: Publish Grebe to object storage
+    needs: pack
+    runs-on: ubuntu-latest
+    # Only from main, and never from a pull request: a fork's PR must not be
+    # able to write to the release bucket.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # THE BUCKET KEY IS AN ENVIRONMENT SECRET, not a repository one, and this
+    # line is what reaches it. These repositories are PUBLIC: a repository-level
+    # secret is readable by any workflow on any branch a collaborator can push,
+    # and this key writes to gammonbase-assets-prod — where the engine archives
+    # the app downloads AND EXECUTES are served from. Overwriting one is a
+    # supply-chain write, and on Windows and Linux there is no signature check
+    # to catch it. The environment restricts it to main and v* tags, the same
+    # protection the Apple signing credentials get.
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Collect every platform's release
+        uses: actions/download-artifact@v4
+        with:
+          pattern: grebe-*
+          path: incoming
+          merge-multiple: true
+
+      # Skipped rather than failed when the bucket credentials are absent. The
+      # engine repositories that already publish had theirs set by hand, and
+      # until this one does the build should still go green and still produce
+      # downloadable artifacts — a missing secret is a setup step, not a broken
+      # build. It says so loudly in the summary so it cannot be mistaken for
+      # having published.
+      - name: Publish
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.SCW_OBJECT_STORAGE_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCW_OBJECT_STORAGE_SECRET_KEY }}
+          AWS_DEFAULT_REGION: fr-par
+        run: |
+          if [ -z "${AWS_ACCESS_KEY_ID}" ]; then
+            echo "::warning::SCW_OBJECT_STORAGE_ACCESS_KEY is not set on this \
+          repository — built but NOT published. Set the same pair \
+          sage-engine-server uses to turn this on."
+            echo "### Not published" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "Object storage credentials are not set on this repository." \
+              >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          base="s3://${S3_BUCKET}/${ENGINES_PREFIX}/${ENGINE_ID}"
+          find incoming -name release.json | while read -r manifest; do
+            dir=$(dirname "$manifest")
+            version=$(python -c "import json,sys;print(json.load(open(sys.argv[1]))['version'])" "$manifest")
+            platform=$(python -c "import json,sys;print(json.load(open(sys.argv[1]))['platform'])" "$manifest")
+            archive=$(python -c "import json,sys;print(json.load(open(sys.argv[1]))['file'])" "$manifest")
+            target="${base}/${version}/${platform}"
+
+            # macOS is staged for notarization, not published here.
+            # complete-notarization.yml promotes it once Apple has answered;
+            # publishing it now would offer a download Gatekeeper refuses.
+            case "$platform" in
+              macos-*)
+                echo "skipping ${platform}: awaiting notarization"
+                continue
+                ;;
+            esac
+
+            # ARCHIVE FIRST, MANIFEST SECOND, and the order is the whole of it:
+            # the catalogue is composed from release.json, so publishing the
+            # manifest before the bytes it names would offer a download that
+            #404s for as long as the upload takes.
+            aws s3 cp "${dir}/${archive}" "${target}/${archive}" \
+              --endpoint-url "${S3_ENDPOINT}" --content-type application/zip
+            aws s3 cp "$manifest" "${target}/release.json" \
+              --endpoint-url "${S3_ENDPOINT}" --content-type application/json
+            echo "published ${ENGINE_ID} ${version} ${platform}"
+          done
+
+          # Last, and identical from every platform, so whichever writes it wins
+          # and they all agree.
+          aws s3 cp "incoming/engines/${ENGINE_ID}/identity.json" \
+            "${base}/identity.json" \
+            --endpoint-url "${S3_ENDPOINT}" --content-type application/json
